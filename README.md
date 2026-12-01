@@ -50,7 +50,7 @@ You'll see a `running` status as each Ansible task starts, then one final status
 
 1. The worker subscribes to the tasks topic (MQTT), or polls the tasks endpoint (HTTP).
 2. Each request is parsed and put on a bounded queue. When the queue is full, the request is rejected straight away with a `failed` status.
-3. One executor takes tasks off the queue and runs them one at a time. Before each run it checks the playbook path, the inventory and `extra_vars`, and runs `git pull` when the request asks for it.
+3. One executor takes tasks off the queue and runs them one at a time. Before each run it checks the playbook path and `extra_vars`, runs `git pull` when the request asks for it, and then checks the inventory.
 4. While `ansible-playbook` runs, the worker reads its output, counts results (ok, changed, failed, skipped, unreachable) and collects error messages.
 5. Status updates go back to the source: `running` while the playbook runs, then exactly one of `success`, `failed`, `timeout` or `cancelled`.
 
@@ -66,8 +66,9 @@ Anyone who can send a task can run any playbook in the playbook directory agains
 
 Within that, the worker limits what a request can do:
 
-- Playbook and inventory paths must stay inside the playbook directory. `~` and `$` are rejected in the inventory, because Ansible expands them after the check and runs executable files it finds in an inventory directory.
-- Entries in an inline host list must look like hostnames, IP addresses or range patterns.
+- The playbook and inventory a request names must resolve to a path inside the playbook directory. `~`, `$` and `..` are rejected in the inventory, because Ansible expands them after the check and runs executable files it finds in an inventory directory.
+- The check covers the path a request names, not what that inventory loads in turn. Symlinks and scripts inside the playbook directory are trusted like the rest of its contents.
+- Entries in an inline host list must look like hostnames or IP addresses.
 - `extra_vars` may not contain `ansible_*` keys. Extra vars override inventory variables, and settings like `ansible_ssh_common_args` or `ansible_connection` would let a request run commands on the worker itself. Set connection variables in the inventory.
 - `extra_vars` keys and values may not contain Jinja2 markers (`{{`, `}}`, `{%`, `%}`, `{#`, `#}`).
 
@@ -113,7 +114,7 @@ A task request is a JSON object, the same for both transports. Only `task_id`, `
 
 The inventory is one of two things:
 
-- An inline host list, recognised by the comma: `web01.example.com,web02.example.com,` or `localhost,`.
+- An inline host list, recognised by the comma: `web01.example.com,web02.example.com,` or `localhost,`. Ranges like `web[01:10]` aren't expanded here; put those in an inventory file.
 - A file or directory inside the playbook directory: `hosts.yml` or `inventories/production`. It must exist, so a bare `localhost` without the comma is rejected.
 
 `git_pull` holds a lock, so two tasks never pull at the same time.

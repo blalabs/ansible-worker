@@ -135,14 +135,13 @@ impl Executor {
     /// Validate the requested inventory and return the value to pass to `-i`.
     ///
     /// Anything containing a comma is an inline host list; every entry must
-    /// look like a hostname, IP address or range pattern. Anything else must
-    /// be a file or directory inside the playbook directory, and the
-    /// canonical path is returned.
+    /// look like a hostname or IP address. Anything else must be a file or
+    /// directory inside the playbook directory.
     ///
     /// Ansible expands `~` and `$VAR` in inventory paths after this check,
     /// and runs executable files in an inventory directory as dynamic
     /// inventory scripts. So `~`, `$HOME` or `..` would load (and run) files
-    /// outside the playbook directory; both characters are rejected outright.
+    /// outside the playbook directory; all three are rejected outright.
     fn validate_inventory(&self, inventory: &str, base_dir: &Path) -> Result<String, String> {
         if inventory.contains('~') || inventory.contains('$') {
             return Err("'~' and '$' are not allowed in the inventory".to_string());
@@ -160,15 +159,41 @@ impl Executor {
             if let Some(bad) = hosts.iter().find(|host| !Self::is_valid_inline_host(host)) {
                 return Err(format!("invalid host in inline host list: {}", bad));
             }
+            // Ansible checks the filesystem before treating a value as a host
+            // list, relative to its working directory (the playbook directory).
+            // A file or symlink named like the list would be loaded instead,
+            // without the containment check below.
+            if base_dir.join(inventory).symlink_metadata().is_ok() {
+                return Err("inline host list matches a file in the playbook directory".to_string());
+            }
             return Ok(inventory.to_string());
         }
 
-        let path = self.validate_path_within_base(inventory, base_dir)?;
-        Ok(path.to_string_lossy().to_string())
+        // Ansible normalises `..` lexically (without following symlinks), so a
+        // path like `link/../../etc` can point elsewhere for Ansible than for
+        // the canonical check below.
+        if Path::new(inventory)
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+        {
+            return Err("'..' is not allowed in the inventory path".to_string());
+        }
+
+        // The canonical path is only used for the containment check. Ansible
+        // gets the requested path, because it looks up group_vars and
+        // host_vars next to the inventory source: resolving a symlinked
+        // inventory would silently drop those variables.
+        self.validate_path_within_base(inventory, base_dir)?;
+        let canonical_base = base_dir
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve base directory: {}", e))?;
+        Ok(canonical_base.join(inventory).to_string_lossy().to_string())
     }
 
-    /// Check that an inline inventory entry is a hostname, IPv4/IPv6 address
-    /// or Ansible range pattern (`web[01:10].example.com`), and not a path.
+    /// Check that an inline inventory entry is a hostname or IPv4/IPv6
+    /// address (optionally with a port), and not a path. Ansible's default
+    /// `host_list` plugin does not expand ranges, so `web[01:10]` passes but
+    /// is used as a literal hostname.
     fn is_valid_inline_host(host: &str) -> bool {
         !host.starts_with('-')
             && host.chars().all(|c| {
@@ -275,16 +300,6 @@ impl Executor {
             }
         };
 
-        // Validate inventory: an inline host list, or a path inside the playbook directory
-        let inventory = match self.validate_inventory(&task.request.inventory, base_dir) {
-            Ok(inventory) => inventory,
-            Err(e) => {
-                task.fail(None, Some(format!("Invalid inventory: {}", e)));
-                self.send_status(&task.status).await;
-                return Ok(());
-            }
-        };
-
         // Sanitize extra vars to prevent template injection
         if let Some(extra_vars) = &task.request.extra_vars {
             if let Err(e) = self.sanitize_extra_vars(extra_vars) {
@@ -305,6 +320,18 @@ impl Executor {
                 return Ok(());
             }
         }
+
+        // Validate inventory: an inline host list, or a path inside the playbook
+        // directory. This runs after the optional git pull, because the pull
+        // can add the inventory or change where a symlink in it points.
+        let inventory = match self.validate_inventory(&task.request.inventory, base_dir) {
+            Ok(inventory) => inventory,
+            Err(e) => {
+                task.fail(None, Some(format!("Invalid inventory: {}", e)));
+                self.send_status(&task.status).await;
+                return Ok(());
+            }
+        };
 
         // Verify playbook file exists (after potential git pull)
         if !playbook_path.exists() {
@@ -1093,5 +1120,50 @@ mod tests {
         assert!(check(",").is_err());
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_validate_inventory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("aw-inv-link-{}", uuid::Uuid::new_v4()));
+        let base = root.join("playbooks");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(base.join("shared")).unwrap();
+        std::fs::create_dir_all(base.join("inventories/prod/group_vars")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(base.join("shared/hosts.yml"), b"---\n").unwrap();
+        symlink(
+            base.join("shared/hosts.yml"),
+            base.join("inventories/prod/hosts.yml"),
+        )
+        .unwrap();
+        symlink(&outside, base.join("escape")).unwrap();
+        symlink(&outside, base.join("prod,")).unwrap();
+
+        let (executor, _rx, _shutdown_tx) = make_executor();
+        let check = |inventory: &str| executor.validate_inventory(inventory, &base);
+        let canonical_base = base.canonicalize().unwrap();
+
+        // A symlink inside the base keeps its requested path, so Ansible
+        // still finds inventories/prod/group_vars.
+        assert_eq!(
+            check("inventories/prod/hosts.yml").unwrap(),
+            canonical_base
+                .join("inventories/prod/hosts.yml")
+                .to_string_lossy()
+        );
+
+        // A symlink pointing outside the base is rejected.
+        assert!(check("escape").is_err());
+
+        // `..` is rejected even when the canonical path stays inside the base.
+        assert!(check("inventories/../shared/hosts.yml").is_err());
+
+        // An inline list that names a file in the base would be loaded as a file.
+        assert!(check("prod,").is_err());
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }
