@@ -231,7 +231,8 @@ A task request is JSON and is the same for both transports. Over MQTT it is the 
 }
 ```
 
-- `playbook` and file based `inventory` are resolved relative to the configured playbook directory. An inventory ending in `,` or one without a path separator is treated as an inline host list and passed through.
+- `playbook` and file based `inventory` are resolved relative to the configured playbook directory and must stay inside it. An inventory containing a `,` is an inline host list (`web01,web02,`); each entry must be a hostname, IP address or range pattern. Anything else must be an existing file or directory, so use `localhost,` rather than `localhost`.
+- `extra_vars` may not set `ansible_*` variables (see [Safety](#safety)).
 - `git_pull` runs `git pull` in the playbook directory before the run. This is guarded by a lock so concurrent tasks do not collide.
 - `timeout` overrides the worker default for that task.
 
@@ -362,7 +363,7 @@ Failed run, with the captured error:
 }
 ```
 
-Validation failures (a playbook path outside the playbook directory, a missing playbook, template markers in `extra_vars`, or a failed `git pull`) produce the same `failed` shape with `started_at` null, `return_code` null, and the reason in `error_message`.
+Validation failures (a playbook or inventory path outside the playbook directory, a missing playbook, template markers or `ansible_*` keys in `extra_vars`, or a failed `git pull`) produce the same `failed` shape with `started_at` null, `return_code` null, and the reason in `error_message`.
 
 ### Rejection: queue full
 
@@ -393,7 +394,12 @@ On `Ctrl+C` or `SIGTERM`, any tasks still queued are cancelled and published as 
 
 ## Safety
 
-- Playbook and inventory paths are checked to stay inside the playbook directory, so a request cannot reach files elsewhere on the host.
+Anyone who can publish a task can run the playbooks in the playbook directory against any host the worker can reach. Restrict who can publish to the tasks topic (broker ACLs) or the HTTP endpoint, and use TLS.
+
+Within that, the worker limits what a task request can do:
+
+- Playbook and inventory paths are checked to stay inside the playbook directory, so a request cannot reach files elsewhere on the host. `~` and `$` are rejected in the inventory, because Ansible expands them after the check and runs executable files in an inventory directory.
+- `extra_vars` may not contain `ansible_*` keys. Extra vars override inventory variables, and settings like `ansible_ssh_common_args` or `ansible_connection` would let a request run commands on the worker. Set connection variables in the inventory instead.
 - `extra_vars` are scanned for Jinja2 markers (`{{`, `}}`, `{%`, and so on) and rejected if found, to avoid template injection through task input.
 
 ## License

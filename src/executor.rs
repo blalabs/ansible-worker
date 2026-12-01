@@ -112,12 +112,75 @@ impl Executor {
                 return Err(format!("Template injection detected in key: {}", key));
             }
 
+            // Extra vars have the highest precedence in Ansible, so an `ansible_*`
+            // key overrides connection settings for every host. Values such as
+            // `ansible_ssh_common_args: "-o ProxyCommand=..."` or
+            // `ansible_connection: local` run commands on the worker itself
+            // without any Jinja2, so the template check above does not catch them.
+            if Self::is_reserved_var(key) {
+                return Err(format!(
+                    "Reserved variable not allowed in extra vars: {}",
+                    key
+                ));
+            }
+
             // Recursively check and sanitize values
             let sanitized_value = Self::sanitize_value(value)?;
             sanitized.insert(key.clone(), sanitized_value);
         }
 
         Ok(sanitized)
+    }
+
+    /// Validate the requested inventory and return the value to pass to `-i`.
+    ///
+    /// Anything containing a comma is an inline host list; every entry must
+    /// look like a hostname, IP address or range pattern. Anything else must
+    /// be a file or directory inside the playbook directory, and the
+    /// canonical path is returned.
+    ///
+    /// Ansible expands `~` and `$VAR` in inventory paths after this check,
+    /// and runs executable files in an inventory directory as dynamic
+    /// inventory scripts. So `~`, `$HOME` or `..` would load (and run) files
+    /// outside the playbook directory; both characters are rejected outright.
+    fn validate_inventory(&self, inventory: &str, base_dir: &Path) -> Result<String, String> {
+        if inventory.contains('~') || inventory.contains('$') {
+            return Err("'~' and '$' are not allowed in the inventory".to_string());
+        }
+
+        if inventory.contains(',') {
+            let hosts: Vec<&str> = inventory
+                .split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .collect();
+            if hosts.is_empty() {
+                return Err("inline host list is empty".to_string());
+            }
+            if let Some(bad) = hosts.iter().find(|host| !Self::is_valid_inline_host(host)) {
+                return Err(format!("invalid host in inline host list: {}", bad));
+            }
+            return Ok(inventory.to_string());
+        }
+
+        let path = self.validate_path_within_base(inventory, base_dir)?;
+        Ok(path.to_string_lossy().to_string())
+    }
+
+    /// Check that an inline inventory entry is a hostname, IPv4/IPv6 address
+    /// or Ansible range pattern (`web[01:10].example.com`), and not a path.
+    fn is_valid_inline_host(host: &str) -> bool {
+        !host.starts_with('-')
+            && host.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']')
+            })
+    }
+
+    /// Check if a variable name is an Ansible connection or behavioural
+    /// variable (`ansible_*`). Ansible treats variable names case-sensitively,
+    /// but the check is case-insensitive to be safe.
+    fn is_reserved_var(key: &str) -> bool {
+        key.trim().to_ascii_lowercase().starts_with("ansible_")
     }
 
     /// Check if a string contains Jinja2 template patterns
@@ -135,7 +198,9 @@ impl Executor {
         match value {
             serde_json::Value::String(s) => {
                 if Self::contains_template_pattern(s) {
-                    return Err(format!("Template injection detected in value: {}", s));
+                    // Don't echo the value: it may be a secret, and this message
+                    // ends up in the published task status.
+                    return Err("Template injection detected in a value".to_string());
                 }
                 Ok(value.clone())
             }
@@ -210,19 +275,15 @@ impl Executor {
             }
         };
 
-        // Validate inventory path (must be within playbook directory or a simple hostname pattern)
-        let inventory = &task.request.inventory;
-        let is_simple_inventory =
-            inventory.ends_with(',') || (!inventory.contains('/') && !inventory.contains('\\'));
-
-        if !is_simple_inventory {
-            // It's a file path, validate it's within the base directory
-            if let Err(e) = self.validate_path_within_base(inventory, base_dir) {
-                task.fail(None, Some(format!("Invalid inventory path: {}", e)));
+        // Validate inventory: an inline host list, or a path inside the playbook directory
+        let inventory = match self.validate_inventory(&task.request.inventory, base_dir) {
+            Ok(inventory) => inventory,
+            Err(e) => {
+                task.fail(None, Some(format!("Invalid inventory: {}", e)));
                 self.send_status(&task.status).await;
                 return Ok(());
             }
-        }
+        };
 
         // Sanitize extra vars to prevent template injection
         if let Some(extra_vars) = &task.request.extra_vars {
@@ -257,7 +318,7 @@ impl Executor {
         self.send_status(&task.status).await;
 
         // Build command arguments (use validated playbook path)
-        let args = self.build_args(&task, &playbook_path);
+        let args = self.build_args(&task, &playbook_path, &inventory);
 
         info!("Running ansible-playbook with args: {:?}", args.join(" "));
 
@@ -313,15 +374,15 @@ impl Executor {
     }
 
     /// Build command-line arguments for ansible-playbook
-    fn build_args(&self, task: &Task, playbook_path: &Path) -> Vec<String> {
+    fn build_args(&self, task: &Task, playbook_path: &Path, inventory: &str) -> Vec<String> {
         let mut args = Vec::new();
 
         // Playbook path (already validated)
         args.push(playbook_path.to_string_lossy().to_string());
 
-        // Inventory
+        // Inventory (already validated)
         args.push("-i".to_string());
-        args.push(task.request.inventory.clone());
+        args.push(inventory.to_string());
 
         // Extra vars
         if let Some(extra_vars) = &task.request.extra_vars {
@@ -781,7 +842,7 @@ mod tests {
 
         let task = make_task();
         let playbook_path = Path::new("/tmp/test.yml");
-        let args = executor.build_args(&task, playbook_path);
+        let args = executor.build_args(&task, playbook_path, "localhost,");
 
         assert!(args.contains(&"/tmp/test.yml".to_string()));
         assert!(args.contains(&"-i".to_string()));
@@ -947,5 +1008,90 @@ mod tests {
         let mut key_injection = HashMap::new();
         key_injection.insert("{{ x }}".to_string(), serde_json::json!("ok"));
         assert!(executor.sanitize_extra_vars(&key_injection).is_err());
+    }
+
+    #[test]
+    fn test_sanitize_extra_vars_rejects_ansible_vars() {
+        let (executor, _rx, _shutdown_tx) = make_executor();
+
+        // Each of these runs commands on the worker without any Jinja2.
+        for key in [
+            "ansible_ssh_common_args",
+            "ansible_connection",
+            "ansible_python_interpreter",
+            "ANSIBLE_SSH_EXECUTABLE",
+            " ansible_become",
+        ] {
+            let mut vars = HashMap::new();
+            vars.insert(
+                key.to_string(),
+                serde_json::json!("-o ProxyCommand=\"sh -c 'id'\""),
+            );
+            assert!(
+                executor.sanitize_extra_vars(&vars).is_err(),
+                "{key} must be rejected"
+            );
+        }
+
+        // Nested keys are plain data and do not override connection settings.
+        let mut nested = HashMap::new();
+        nested.insert(
+            "app".to_string(),
+            serde_json::json!({ "ansible_like_name": "ok" }),
+        );
+        assert!(executor.sanitize_extra_vars(&nested).is_ok());
+    }
+
+    #[test]
+    fn test_template_error_does_not_echo_value() {
+        let (executor, _rx, _shutdown_tx) = make_executor();
+        let mut vars = HashMap::new();
+        vars.insert("token".to_string(), serde_json::json!("s3cret {{ x }}"));
+        let err = executor.sanitize_extra_vars(&vars).unwrap_err();
+        assert!(!err.contains("s3cret"));
+    }
+
+    #[test]
+    fn test_validate_inventory() {
+        let base = std::env::temp_dir().join(format!("aw-inv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("inventories/production")).unwrap();
+        std::fs::write(base.join("hosts.yml"), b"---\n").unwrap();
+
+        let (executor, _rx, _shutdown_tx) = make_executor();
+        let check = |inventory: &str| executor.validate_inventory(inventory, &base);
+
+        // Files and directories inside the playbook directory, with or without a slash.
+        let canonical_base = base.canonicalize().unwrap();
+        assert_eq!(
+            check("hosts.yml").unwrap(),
+            canonical_base.join("hosts.yml").to_string_lossy()
+        );
+        assert!(check("inventories/production").is_ok());
+
+        // Inline host lists.
+        assert_eq!(check("localhost,").unwrap(), "localhost,");
+        assert!(check("web01.example.com,10.0.0.5,").is_ok());
+        assert!(check("web[01:10].example.com,::1,").is_ok());
+
+        // Paths that Ansible would expand or resolve outside the playbook directory.
+        assert!(check("~").is_err());
+        assert!(check("~root").is_err());
+        assert!(check("$HOME").is_err());
+        assert!(check("${HOME}").is_err());
+        assert!(check("..").is_err());
+        assert!(check("../../etc").is_err());
+        assert!(check("/etc").is_err());
+
+        // A name without a comma must exist as a file; it is no longer passed through.
+        assert!(check("production").is_err());
+
+        // Inline lists may not smuggle in paths or options.
+        assert!(check("/etc/hosts,").is_err());
+        assert!(check("~/inv,").is_err());
+        assert!(check("--foo,").is_err());
+        assert!(check("host one,").is_err());
+        assert!(check(",").is_err());
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }
