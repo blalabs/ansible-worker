@@ -231,7 +231,7 @@ A task request is JSON and is the same for both transports. Over MQTT it is the 
 }
 ```
 
-- `playbook` and file based `inventory` are resolved relative to the configured playbook directory and must stay inside it. An inventory containing a `,` is an inline host list (`web01,web02,`); each entry must be a hostname, IP address or range pattern. Anything else must be an existing file or directory, so use `localhost,` rather than `localhost`.
+- `playbook` and file based `inventory` are resolved relative to the configured playbook directory and must stay inside it. An inventory containing a `,` is an inline host list (`web01,web02,`); each entry must be a hostname or IP address. Ansible's default `host_list` plugin doesn't expand ranges such as `web[01:10]`; use an inventory file for those. Anything else must be an existing file or directory, so use `localhost,` rather than `localhost`.
 - `extra_vars` may not set `ansible_*` variables (see [Safety](#safety)).
 - `git_pull` runs `git pull` in the playbook directory before the run. This is guarded by a lock so concurrent tasks do not collide.
 - `timeout` overrides the worker default for that task.
@@ -398,7 +398,7 @@ Anyone who can publish a task can run the playbooks in the playbook directory ag
 
 Within that, the worker limits what a task request can do:
 
-- Playbook and inventory paths are checked to stay inside the playbook directory, so a request cannot reach files elsewhere on the host. `~` and `$` are rejected in the inventory, because Ansible expands them after the check and runs executable files in an inventory directory.
+- The playbook and inventory a request names must resolve to a path inside the playbook directory. `~`, `$` and `..` are rejected in the inventory, because Ansible expands them after the check and runs executable files in an inventory directory. The check covers the path the request names, not what that file or directory loads in turn: symlinks and scripts inside the playbook directory are trusted like the rest of its contents.
 - `extra_vars` may not contain `ansible_*` keys. Extra vars override inventory variables, and settings like `ansible_ssh_common_args` or `ansible_connection` would let a request run commands on the worker. Set connection variables in the inventory instead.
 - `extra_vars` are scanned for Jinja2 markers (`{{`, `}}`, `{%`, and so on) and rejected if found, to avoid template injection through task input.
 
